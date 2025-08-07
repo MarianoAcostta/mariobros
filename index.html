@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Plataformero Retro — estilo Mario</title>
+  <link rel="icon" type="image/png" href="assets/favicon.png" />
+  <style>
+    html,body{margin:0;height:100%;background:#0b0f1a;color:#eef;font-family:system-ui,Segoe UI,Roboto,sans-serif}
+    .wrap{display:grid;place-items:center;min-height:100%}
+    canvas{background:linear-gradient(#70c5ff,#bfe9ff 60%,#a6d7ff);border:2px solid #223;border-radius:12px;box-shadow:0 12px 30px rgba(0,0,0,.35)}
+    .hud{margin-top:8px;display:flex;gap:14px;align-items:center;flex-wrap:wrap;justify-content:center}
+    .btn{padding:10px 14px;border-radius:999px;border:1px solid #334;background:#141e2e;color:#eef;cursor:pointer}
+    .btn:hover{filter:brightness(1.15)}
+    .kbd{padding:2px 6px;border:1px solid #334;border-radius:6px;background:#0e1726}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <canvas id="game" width="800" height="480" aria-label="Juego estilo Mario"></canvas>
+    <div class="hud">
+      <button class="btn" id="start">▶️ Empezar</button>
+      <span>Controles: <span class="kbd">←</span><span class="kbd">→</span> moverse, <span class="kbd">ESPACIO/↑/W</span> saltar</span>
+      <strong>Puntaje: <span id="score">0</span> · Monedas: <span id="coins">0</span> · Vidas: <span id="lives">3</span></strong>
+    </div>
+  </div>
+
+<script>
+// === PLATAFORMERO EN UN SOLO ARCHIVO ===
+const T=32;                 // tamaño de tile
+const GRAV=0.6, JUMP=-12;   // física
+const MOVE=0.7, AIR=0.5;    // aceleración suelo/aire
+const MAXVX=4.2, MAXVY=14;
+
+const cvs=document.getElementById('game');
+const ctx=cvs.getContext('2d');
+const scoreEl=document.getElementById('score');
+const coinEl=document.getElementById('coins');
+const livesEl=document.getElementById('lives');
+const startBtn=document.getElementById('start');
+
+let map, rows, cols, enemies, coins, flag, player, camX, score, lives, running, t;
+
+// ======== NIVEL ========
+// Leyenda tiles: # bloque sólido, ? bloque misterioso, o moneda, E enemigo, F bandera
+const level=[
+  "                                                                                ",
+  "                                                                                ",
+  "                                                                                ",
+  "                o        o          o         o        o                        ",
+  "         ####         ###      ####      ###        ####         ###             ",
+  "                                                                                ",
+  "      o         o          ?                 o        o                          ",
+  "                ###                 ###                     o                    ",
+  "                                   E                                          F  ",
+  "         ##                 o            ##             ######            ####### ",
+  "                 ####                 ####         o                            #",
+  "     E         o        ###     E              ###        ###        o          #",
+  "############        #############       ############   #########   ##############",
+  "##############   #################   ################  ###########################",
+  "#################################################################################"
+];
+
+function reset(){
+  map=level.map(r=>r.split('')); rows=map.length; cols=map[0].length;
+  player={x:2*T, y:(rows-4)*T, vx:0, vy:0, w:22, h:28, onGround:false, facing:1, inv:0};
+  enemies=[]; coins=0; score=0; lives = lives ?? 3; // conservar vidas entre reinicios
+  camX=0; running=true; t=0;
+  // parsear mapa
+  for(let y=0;y<rows;y++){
+    for(let x=0;x<cols;x++){
+      const c=map[y][x];
+      if(c==='E'){ enemies.push(spawnEnemy(x*T,(y-1)*T)); map[y][x]=' '; }
+      if(c==='F'){ flag={x:x*T,y:(y-4)*T}; map[y][x]=' '; }
+    }
+  }
+  updateHUD();
+}
+
+function spawnEnemy(x,y){ return {x,y,vx:-1.2,vy:0,w:24,h:24,alive:true}; }
+
+function tileAt(px,py){
+  const tx=Math.floor(px/T), ty=Math.floor(py/T);
+  if(ty>=rows) return '#';
+  if(tx<0||tx>=cols||ty<0) return ' ';
+  return map[ty][tx];
+}
+function solid(ch){ return ch==='#'; }
+
+function setTile(tx,ty,ch){ if(tx>=0&&tx<cols&&ty>=0&&ty<rows) map[ty][tx]=ch; }
+
+function rectVsTiles(obj, dx, dy){
+  // Resuelve colisiones por ejes contra bloques sólidos (#)
+  let nx=obj.x+dx, ny=obj.y+dy; let vx=obj.vx, vy=obj.vy; let onGround=false;
+  // Horizontal
+  if(dx!==0){
+    const left = Math.floor((Math.min(obj.x, nx))/T);
+    const right = Math.floor((Math.max(obj.x, nx)+obj.w-1)/T);
+    const top = Math.floor(obj.y/T);
+    const bottom = Math.floor((obj.y+obj.h-1)/T);
+    for(let ty=top; ty<=bottom; ty++){
+      for(let tx=left; tx<=right; tx++){
+        if(solid(tileAt(tx*T, ty*T))){
+          if(dx>0){ nx = Math.min(nx, tx*T - obj.w); vx=0; }
+          else { nx = Math.max(nx, (tx+1)*T); vx=0; }
+        }
+      }
+    }
+  }
+  // Vertical
+  if(dy!==0){
+    const left = Math.floor(nx/T);
+    const right = Math.floor((nx+obj.w-1)/T);
+    const top = Math.floor((Math.min(obj.y, ny))/T);
+    const bottom = Math.floor((Math.max(obj.y, ny)+obj.h-1)/T);
+    for(let ty=top; ty<=bottom; ty++){
+      for(let tx=left; tx<=right; tx++){
+        if(solid(tileAt(tx*T, ty*T))){
+          if(dy>0){ ny = Math.min(ny, ty*T - obj.h); vy=0; onGround=true; }
+          else { ny = Math.max(ny, (ty+1)*T); vy=0; }
+        }
+      }
+    }
+  }
+  return {x:nx,y:ny,vx,vy,onGround};
+}
+
+// === ENTRADAS ===
+const keys={};
+window.addEventListener('keydown',e=>{ if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space','KeyA','KeyD','KeyW'].includes(e.code)) e.preventDefault(); keys[e.code]=true; if(!running) start();});
+window.addEventListener('keyup',e=>keys[e.code]=false);
+window.addEventListener('pointerdown',()=>{ if(!running) start(); else jump(); });
+
+function jump(){ if(player.onGround){ player.vy = JUMP; player.onGround=false; }}
+
+function updatePlayer(){
+  const ax = (keys['ArrowLeft']||keys['KeyA']? -1:0) + (keys['ArrowRight']||keys['KeyD']? 1:0);
+  const moveAcc = player.onGround? MOVE : AIR;
+  player.vx += ax * moveAcc;
+  if(Math.sign(player.vx)!==0 && ax===0) player.vx *= player.onGround? 0.80 : 0.98;
+  player.vx = Math.max(-MAXVX, Math.min(MAXVX, player.vx));
+  player.vy = Math.min(MAXVY, player.vy + GRAV);
+  if((keys['Space']||keys['ArrowUp']||keys['KeyW'])) jump();
+
+  const col1 = rectVsTiles(player, player.vx, 0); player.x=col1.x; player.vx=col1.vx;
+  const col2 = rectVsTiles(player, 0, player.vy); player.y=col2.y; player.vy=col2.vy; player.onGround=col2.onGround;
+  player.facing = player.vx>=0?1:-1;
+
+  // recoger monedas y activar ?
+  const tx=Math.floor((player.x+player.w/2)/T), ty=Math.floor((player.y+player.h/2)/T);
+  const around=[[0,0],[0,-1],[1,0],[-1,0],[0,1]];
+  for(const [dx,dy] of around){
+    const ch=tileAt((tx+dx)*T,(ty+dy)*T);
+    if(ch==='o'){ setTile(tx+dx,ty+dy,' '); coins++; score+=100; updateHUD(); }
+    if(ch==='?'){
+      // golpear por abajo
+      const headY = Math.floor((player.y-1)/T);
+      if(ty+dy===headY){ setTile(tx+dx,ty+dy,'#'); coins++; score+=200; updateHUD(); }
+    }
+  }
+
+  // caida fuera del mapa
+  if(player.y>rows*T){ death(); }
+}
+
+function updateEnemies(){
+  for(const e of enemies){ if(!e.alive) continue;
+    e.vy = Math.min(MAXVY, e.vy + GRAV);
+    // cambiar de dirección si pega contra pared o borde
+    let next = rectVsTiles(e, e.vx, 0); if(next.vx===0) e.vx*=-1; else { e.x=next.x; }
+    next = rectVsTiles(e, 0, e.vy); e.y=next.y; e.vy=next.vy; e.onGround=next.onGround;
+
+    // si no hay suelo adelante, girar
+    const aheadX = e.x + (e.vx>0? e.w+1 : -1);
+    const under = tileAt(aheadX, e.y+e.h+1);
+    if(!solid(under) && e.onGround){ e.vx*=-1; }
+
+    // colisión con jugador
+    if(rectsOverlap(player,e) && player.inv<=0){
+      if(player.vy>1 && player.y+player.h-4 <= e.y){ // pisar
+        e.alive=false; score+=200; updateHUD(); player.vy = JUMP*0.6;
+      }else{
+        hurt();
+      }
+    }
+  }
+}
+
+function rectsOverlap(a,b){ return a.x<b.x+b.w && a.x+a.w>b.x && a.y<b.y+b.h && a.y+a.h>b.y; }
+
+function hurt(){
+  if(player.inv>0) return; lives--; player.inv=90; score=Math.max(0,score-200); updateHUD();
+  if(lives<0){ gameOver(); return; }
+}
+
+function death(){ lives--; updateHUD(); if(lives<0){ gameOver(); } else { reset(); }}
+
+function reachedFlag(){ return flag && player.x+player.w>flag.x && player.y+player.h>flag.y; }
+
+function gameOver(){ running=false; draw(); overlay('Game Over','Pulsa ▶️ para reiniciar'); }
+function win(){ running=false; draw(); overlay('¡Victoria!','Llegaste a la bandera'); }
+
+function overlay(title,subtitle){
+  ctx.fillStyle='rgba(0,0,0,.45)'; ctx.fillRect(0,0,cvs.width,cvs.height);
+  ctx.fillStyle='#fff'; ctx.font='bold 36px system-ui'; ctx.fillText(title, cvs.width/2-ctx.measureText(title).width/2, 200);
+  ctx.font='18px system-ui'; ctx.fillText(subtitle, cvs.width/2-ctx.measureText(subtitle).width/2, 240);
+}
+
+function updateHUD(){ scoreEl.textContent=score; coinEl.textContent=coins; livesEl.textContent=lives<0?0:lives; }
+
+function step(){ if(!running) return; t++;
+  updatePlayer();
+  updateEnemies();
+  if(reachedFlag()) return win();
+  // cámara
+  camX = Math.max(0, Math.min(player.x - cvs.width/2 + player.w/2, cols*T - cvs.width));
+  draw(); requestAnimationFrame(step);
+}
+
+function draw(){
+  // fondo ya está con gradiente por CSS; dibujar colinas
+  ctx.clearRect(0,0,cvs.width,cvs.height);
+  ctx.save(); ctx.translate(-camX,0);
+  // Tiles
+  for(let y=0;y<rows;y++){
+    for(let x=0;x<cols;x++){
+      const ch=map[y][x]; const px=x*T, py=y*T;
+      if(ch==='#'){ ctx.fillStyle='#6b4c2a'; ctx.fillRect(px,py,T,T); ctx.fillStyle='#8a5f35'; ctx.fillRect(px+4,py+4,T-8,T-8); }
+      else if(ch==='o'){ ctx.fillStyle='#ffd166'; ctx.beginPath(); ctx.arc(px+T/2,py+T/2,8,0,Math.PI*2); ctx.fill(); }
+      else if(ch==='?'){ ctx.fillStyle='#c78b2a'; ctx.fillRect(px,py,T,T); ctx.fillStyle='#fff'; ctx.fillText('?',px+10,py+22); }
+    }
+  }
+  // bandera
+  if(flag){ ctx.fillStyle='#2b2b2b'; ctx.fillRect(flag.x, flag.y, 6, 80); ctx.fillStyle='#ff5d5d'; ctx.fillRect(flag.x+6, flag.y+6, 22, 16); }
+  // enemigos
+  for(const e of enemies){ if(!e.alive) continue; ctx.fillStyle='#8b5cf6'; ctx.fillRect(e.x, e.y, e.w, e.h); }
+  // jugador
+  ctx.fillStyle = player.inv>0 ? (t%6<3?'#79caff':'#2dd4bf') : '#2dd4bf';
+  ctx.fillRect(player.x, player.y, player.w, player.h);
+  // sombra suelo
+  ctx.fillStyle='rgba(0,0,0,.15)'; ctx.fillRect(camX, (rows-1)*T-4, cvs.width, 6);
+  ctx.restore();
+}
+
+function start(){ if(!running){ reset(); draw(); requestAnimationFrame(step);} }
+
+startBtn.addEventListener('click',()=>{ start(); });
+
+// Pantalla inicial
+reset(); running=false; draw(); overlay('Plataformero Retro','Pulsa ▶️ o ESPACIO para jugar');
+</script>
+</body>
+</html>
